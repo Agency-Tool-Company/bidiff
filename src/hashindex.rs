@@ -1,5 +1,7 @@
 use std::cmp::min;
 use std::fmt;
+use std::io;
+use std::path::Path;
 
 // ---------------------------------------------------------------------------
 // Inlined from sacabase: common_prefix_len, LongestCommonSubstring
@@ -54,7 +56,9 @@ pub fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 
 mod mmap_table {
     use memmap2::{MmapMut, MmapOptions};
+    use std::fs::File;
     use std::io;
+    use std::path::Path;
 
     /// A u64 array backed by a file-backed mmap (via tempfile + memmap2).
     /// The kernel can page out entries to disk under memory pressure.
@@ -76,18 +80,19 @@ mod mmap_table {
         /// Create a new table of `len` u64 slots, all initialized to zero (EMPTY).
         ///
         /// If `use_ram` is true, uses an anonymous mmap (pinned in RAM, faster).
-        /// If false, uses a file-backed mmap (kernel can page to disk under memory pressure).
-        pub fn new(len: usize, use_ram: bool) -> io::Result<Self> {
+        /// If false, uses a file-backed mmap (kernel can page to disk under memory pressure),
+        /// in `dir`, or in the current directory when `dir` is `None`.
+        pub fn new(len: usize, use_ram: bool, dir: Option<&Path>) -> io::Result<Self> {
             let byte_len = len * std::mem::size_of::<u64>();
 
             let mmap = if use_ram {
                 // SAFETY: Anonymous mmap — no file backing, no external references.
                 MmapMut::map_anon(byte_len)?
             } else {
-                // Use current directory (real FS) instead of /tmp (often tmpfs).
+                // The default is the current directory (real FS), not /tmp (often tmpfs).
                 // On tmpfs, pages can't be paged to disk under memory pressure.
-                let file = tempfile::tempfile_in(".")?;
-                file.set_len(byte_len as u64)?;
+                let file = tempfile::tempfile_in(dir.unwrap_or(Path::new(".")))?;
+                reserve(&file, byte_len as u64)?;
                 // SAFETY: Private tempfile — no other process can modify the mapping.
                 // The file handle is dropped after mmap creation; the mapping persists.
                 unsafe { MmapOptions::new().len(byte_len).map_mut(&file)? }
@@ -141,6 +146,41 @@ mod mmap_table {
                 std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
             }
         }
+    }
+
+    /// Give `file` `len` bytes of real blocks before it is mapped.
+    ///
+    /// A write through a `MAP_SHARED` map into a hole of a sparse file needs
+    /// a free block. On a full filesystem the kernel cannot give one, so it
+    /// sends SIGBUS, and no error can come back. `fallocate` takes the blocks
+    /// now, so a full filesystem is an `ENOSPC` error here instead.
+    #[cfg(target_os = "linux")]
+    fn reserve(file: &File, len: u64) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let off_len = libc::off_t::try_from(len).map_err(io::Error::other)?;
+        loop {
+            // SAFETY: `file` owns the descriptor for the whole call, and
+            // `fallocate` reads no memory of this process.
+            if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, off_len) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // The filesystem has no `fallocate` (for example some FUSE
+                // and NFSv3 mounts). Use a sparse file, as before. There, a
+                // full disk can still end the process with SIGBUS.
+                Some(libc::EOPNOTSUPP) => return file.set_len(len),
+                _ => return Err(err),
+            }
+        }
+    }
+
+    /// Other platforms have no `fallocate`, so the file stays sparse. A full
+    /// disk can still end the process with SIGBUS there.
+    #[cfg(not(target_os = "linux"))]
+    fn reserve(file: &File, len: u64) -> io::Result<()> {
+        file.set_len(len)
     }
 }
 
@@ -238,35 +278,48 @@ impl<'a> HashIndex<'a> {
     ///
     /// The block size controls the granularity of matching. Smaller blocks find
     /// more matches but use more memory. 32 bytes is a good default.
-    pub fn new(text: &'a [u8], block_size: usize, use_ram: bool) -> Self {
-        let index = Self::new_empty(text, block_size, use_ram);
+    ///
+    /// The table goes in `table_dir` (see [`crate::DiffParams::table_dir`]).
+    /// An error to make the table (for example `ENOSPC`) is returned.
+    pub fn new(
+        text: &'a [u8],
+        block_size: usize,
+        use_ram: bool,
+        table_dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let index = Self::new_empty(text, block_size, use_ram, table_dir)?;
         index.populate();
-        index
+        Ok(index)
     }
 
     /// Allocate an empty hash index (table created but no entries inserted).
     /// Call `populate()` to insert entries. Lookups on an unpopulated index
     /// return no matches.
-    pub fn new_empty(text: &'a [u8], block_size: usize, use_ram: bool) -> Self {
+    pub fn new_empty(
+        text: &'a [u8],
+        block_size: usize,
+        use_ram: bool,
+        table_dir: Option<&Path>,
+    ) -> io::Result<Self> {
         assert!(block_size >= 4, "block_size must be at least 4");
 
         if text.len() < block_size {
-            return Self {
+            return Ok(Self {
                 text,
                 block_size,
-                table: MmapTable::new(BUCKET_SIZE, use_ram).expect("failed to allocate hash table"),
+                table: MmapTable::new(BUCKET_SIZE, use_ram, table_dir)?,
                 mask: 0, // 1 bucket
-            };
+            });
         }
 
         let num_entries = text.len() / block_size;
         if num_entries == 0 {
-            return Self {
+            return Ok(Self {
                 text,
                 block_size,
-                table: MmapTable::new(BUCKET_SIZE, use_ram).expect("failed to allocate hash table"),
+                table: MmapTable::new(BUCKET_SIZE, use_ram, table_dir)?,
                 mask: 0, // 1 bucket
-            };
+            });
         }
 
         // Bucket mask: num_buckets is a power of 2, mask = num_buckets - 1.
@@ -277,14 +330,14 @@ impl<'a> HashIndex<'a> {
             .max(1);
         let table_size = num_buckets * BUCKET_SIZE;
         let mask = num_buckets - 1;
-        let table = MmapTable::new(table_size, use_ram).expect("failed to allocate hash table");
+        let table = MmapTable::new(table_size, use_ram, table_dir)?;
 
-        Self {
+        Ok(Self {
             text,
             block_size,
             table,
             mask,
-        }
+        })
     }
 
     /// Insert all block-aligned positions into the hash table.
@@ -468,7 +521,7 @@ mod tests {
     #[test]
     fn basic_match() {
         let text = b"hello world, hello rust!";
-        let idx = HashIndex::new(text, 4, true);
+        let idx = HashIndex::new(text, 4, true, None).unwrap();
         // "hell" appears at offset 0 and 13. The hash table stores only one
         // entry per unique block, so we get whichever one was stored. The match
         // extends forward from that point. Either way we get a valid match.
@@ -484,7 +537,7 @@ mod tests {
     #[test]
     fn no_match() {
         let text = b"abcdefghijklmnop";
-        let idx = HashIndex::new(text, 4, true);
+        let idx = HashIndex::new(text, 4, true, None).unwrap();
         let result = idx.longest_substring_match(b"xyzw1234");
         assert_eq!(result.len, 0);
     }
@@ -492,7 +545,7 @@ mod tests {
     #[test]
     fn empty_text() {
         let text = b"";
-        let idx = HashIndex::new(text, 4, true);
+        let idx = HashIndex::new(text, 4, true, None).unwrap();
         let result = idx.longest_substring_match(b"hello");
         assert_eq!(result.len, 0);
     }
@@ -500,7 +553,7 @@ mod tests {
     #[test]
     fn short_needle() {
         let text = b"abcdefghijklmnop";
-        let idx = HashIndex::new(text, 4, true);
+        let idx = HashIndex::new(text, 4, true, None).unwrap();
         // Needle shorter than block_size — can't hash
         let result = idx.longest_substring_match(b"ab");
         assert_eq!(result.len, 0);
@@ -511,7 +564,7 @@ mod tests {
         // "the " starts at offset 0 (aligned to block_size=4),
         // so "the lazy" should find a match starting there or at offset 31.
         let text = b"the quick brown fox jumps over the lazy dog!";
-        let idx = HashIndex::new(text, 4, true);
+        let idx = HashIndex::new(text, 4, true, None).unwrap();
         let result = idx.longest_substring_match(b"the lazy dog!");
         // "the " at offset 32 is block-aligned (32/4=8), should match
         assert!(result.len >= 4, "expected match >= 4, got {}", result.len);

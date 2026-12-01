@@ -392,6 +392,11 @@ pub struct DiffParams {
     /// Use anonymous mmap (RAM) instead of file-backed mmap for the hash table.
     /// Faster but pins memory that can't be paged to disk.
     pub use_ram: bool,
+    /// Directory for the file-backed hash table (`use_ram == false`). `None`
+    /// is the current directory. Give a directory on a real disk with free
+    /// space for the table, about `basis_len / 2` bytes rounded up to a power
+    /// of two. On Linux a full disk is then an `ENOSPC` error from the diff.
+    pub table_dir: Option<std::path::PathBuf>,
 }
 
 impl DiffParams {
@@ -432,6 +437,7 @@ impl DiffParams {
             scan_chunk_size,
             num_threads,
             use_ram: false,
+            table_dir: None,
         })
     }
 }
@@ -443,20 +449,29 @@ impl Default for DiffParams {
             scan_chunk_size: None,
             num_threads: None,
             use_ram: false,
+            table_dir: None,
         }
     }
 }
 
 /// Diff two files
+///
+/// An error to make the hash table is returned as `E::from(io::Error)`.
 #[cfg(feature = "diff")]
 pub fn diff<F, E>(obuf: &[u8], nbuf: &[u8], params: &DiffParams, mut on_match: F) -> Result<(), E>
 where
     F: FnMut(Match) -> Result<(), E>,
+    E: From<std::io::Error>,
 {
     #[cfg(feature = "profiling")]
     let before_index = Instant::now();
 
-    let index = HashIndex::new(obuf, params.block_size, params.use_ram);
+    let index = HashIndex::new(
+        obuf,
+        params.block_size,
+        params.use_ram,
+        params.table_dir.as_deref(),
+    )?;
 
     #[cfg(feature = "profiling")]
     info!(
@@ -587,11 +602,17 @@ pub fn diff_chunked<F, E>(
 ) -> Result<(), E>
 where
     F: FnMut(usize, &[u8], &mut dyn Iterator<Item = Match>, &HashIndex) -> Result<(), E>,
+    E: From<std::io::Error>,
 {
     #[cfg(feature = "profiling")]
     let before_index = Instant::now();
 
-    let index = HashIndex::new(obuf, params.block_size, params.use_ram);
+    let index = HashIndex::new(
+        obuf,
+        params.block_size,
+        params.use_ram,
+        params.table_dir.as_deref(),
+    )?;
 
     #[cfg(feature = "profiling")]
     info!(
@@ -802,6 +823,60 @@ mod tests {
         let newer = apply_instructions(&older[..], &instructions[..]);
 
         super::assert_cycle(&older[..], &newer[..]);
+    }
+
+    fn file_table_params(table_dir: Option<std::path::PathBuf>) -> DiffParams {
+        let mut params = DiffParams::new(32, Some(4096)).unwrap();
+        params.use_ram = false;
+        params.table_dir = table_dir;
+        params
+    }
+
+    fn sample_pair() -> (Vec<u8>, Vec<u8>) {
+        let older: Vec<u8> = (0..64 * 1024u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut newer = older.clone();
+        for b in newer.iter_mut().step_by(997) {
+            *b ^= 0x5a;
+        }
+        newer.extend_from_slice(b"tail that the basis does not hold");
+        (older, newer)
+    }
+
+    fn encode(older: &[u8], newer: &[u8], params: &DiffParams) -> io::Result<Vec<u8>> {
+        let mut patch = Vec::new();
+        simple_diff_chunked_with_params(older, newer, &mut patch, params, 3)?;
+        Ok(patch)
+    }
+
+    /// An error to make the file-backed table comes back from the diff. Before
+    /// `table_dir`, the table went in the current directory and an error
+    /// there panicked in `HashIndex::new_empty`.
+    #[test]
+    fn table_error_is_returned_from_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let (older, newer) = sample_pair();
+        let err = encode(&older, &newer, &file_table_params(Some(missing))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+    }
+
+    /// Where the table lives does not change the patch: the RAM table, the
+    /// file table in the current directory and the file table in `table_dir`
+    /// give the same bytes.
+    #[test]
+    fn patch_bytes_do_not_depend_on_the_table_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, newer) = sample_pair();
+        let in_dir = encode(&older, &newer, &file_table_params(Some(dir.path().into()))).unwrap();
+        let in_cwd = encode(&older, &newer, &file_table_params(None)).unwrap();
+        let mut ram = file_table_params(None);
+        ram.use_ram = true;
+        let in_ram = encode(&older, &newer, &ram).unwrap();
+        assert!(in_dir.len() > 20, "the encode wrote only a header");
+        assert_eq!(in_dir, in_cwd);
+        assert_eq!(in_dir, in_ram);
     }
 
     proptest! {
