@@ -23,6 +23,10 @@ ringbuf = { version = "0.5.2", optional = true }
 memmap2 = { version = "0.9", optional = true }
 tempfile = { version = "3", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# fallocate for the file-backed hash table (src/hashindex.rs).
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"
 
