@@ -395,7 +395,8 @@ pub struct DiffParams {
     /// Directory for the file-backed hash table (`use_ram == false`). `None`
     /// is the current directory. Give a directory on a real disk with free
     /// space for the table, about `basis_len / 2` bytes rounded up to a power
-    /// of two. On Linux a full disk is then an `ENOSPC` error from the diff.
+    /// of two. On Linux, where the filesystem supports `fallocate`, a full
+    /// disk is then an `ENOSPC` error from the diff.
     pub table_dir: Option<std::path::PathBuf>,
 }
 

@@ -155,7 +155,7 @@ mod mmap_table {
     /// sends SIGBUS, and no error can come back. `fallocate` takes the blocks
     /// now, so a full filesystem is an `ENOSPC` error here instead.
     #[cfg(target_os = "linux")]
-    fn reserve(file: &File, len: u64) -> io::Result<()> {
+    pub(super) fn reserve(file: &File, len: u64) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         let off_len = libc::off_t::try_from(len).map_err(io::Error::other)?;
         loop {
@@ -167,10 +167,11 @@ mod mmap_table {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                // The filesystem has no `fallocate` (for example some FUSE
-                // and NFSv3 mounts). Use a sparse file, as before. There, a
-                // full disk can still end the process with SIGBUS.
-                Some(libc::EOPNOTSUPP) => return file.set_len(len),
+                // The filesystem or the sandbox has no `fallocate` (for
+                // example some FUSE and NFSv3 mounts). Use a sparse file, as
+                // before. There, a full disk can still end the process with
+                // SIGBUS.
+                Some(libc::EOPNOTSUPP | libc::ENOSYS) => return file.set_len(len),
                 _ => return Err(err),
             }
         }
@@ -179,7 +180,7 @@ mod mmap_table {
     /// Other platforms have no `fallocate`, so the file stays sparse. A full
     /// disk can still end the process with SIGBUS there.
     #[cfg(not(target_os = "linux"))]
-    fn reserve(file: &File, len: u64) -> io::Result<()> {
+    pub(super) fn reserve(file: &File, len: u64) -> io::Result<()> {
         file.set_len(len)
     }
 }
@@ -568,5 +569,23 @@ mod tests {
         let result = idx.longest_substring_match(b"the lazy dog!");
         // "the " at offset 32 is block-aligned (32/4=8), should match
         assert!(result.len >= 4, "expected match >= 4, got {}", result.len);
+    }
+
+    /// `reserve` gives the file real blocks, not a hole. A sparse file is
+    /// what let a full disk end the process with SIGBUS (ATC-549).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserve_gives_the_file_real_blocks() {
+        use std::os::unix::fs::MetadataExt;
+        let file = tempfile::tempfile().unwrap();
+        let len: u64 = 4 << 20;
+        super::mmap_table::reserve(&file, len).unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.len(), len);
+        assert!(
+            meta.blocks() * 512 >= len,
+            "{} bytes in blocks for a {len}-byte table",
+            meta.blocks() * 512
+        );
     }
 }
