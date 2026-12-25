@@ -181,9 +181,15 @@ mod tests {
     fn a_push_into_a_full_ring_ends_when_the_consumer_is_dropped() {
         let (cons, mut prod) = ring_channel::<u32>(1);
         assert!(prod.push(1));
-        let push = std::thread::spawn(move || prod.push(2));
-        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(prod.push(2)));
+        while !cons.shared.producer_waiting.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // The producer sets the flag under the lock, and `wait` releases it.
+        drop(cons.shared.mu.lock().unwrap());
         drop(cons);
-        assert!(!push.join().unwrap());
+        let pushed = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(pushed, Ok(false));
     }
 }
