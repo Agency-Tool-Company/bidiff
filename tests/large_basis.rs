@@ -6,7 +6,7 @@ use memmap2::Mmap;
 use std::os::unix::fs::FileExt;
 
 const LINE: usize = 1 << 32;
-/// Larger than in production, so the table is 16 MiB and not 4 GiB.
+/// Larger than in production, so the table is 32 MiB and not 4 GiB.
 const BLOCK: usize = 4096;
 
 fn noise(len: usize, mut x: u64) -> Vec<u8> {

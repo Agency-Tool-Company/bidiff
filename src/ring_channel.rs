@@ -64,6 +64,9 @@ impl<T> RingProducer<T> {
                     let guard = self.shared.mu.lock().unwrap();
                     if self.prod.is_full() && !self.is_closed() {
                         self.shared.producer_waiting.store(true, Ordering::Release);
+                        // The consumer can wait already: it saw no waiter while this side was
+                        // between its check and the store above. Wake it, or both wait.
+                        self.shared.condvar.notify_one();
                         drop(self.shared.condvar.wait(guard));
                         self.shared.producer_waiting.store(false, Ordering::Relaxed);
                     }
@@ -81,7 +84,7 @@ impl<T> Drop for RingProducer<T> {
     }
 }
 
-/// Without this, a producer that waits for space in a full ring waits forever.
+/// Without this drop, a producer that waits for space in a full ring waits forever.
 impl<T> Drop for RingConsumer<T> {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
@@ -116,6 +119,9 @@ impl<T> RingConsumer<T> {
             let guard = self.shared.mu.lock().unwrap();
             if self.cons.is_empty() && !self.shared.done.load(Ordering::Acquire) {
                 self.shared.consumer_waiting.store(true, Ordering::Release);
+                // The producer can wait already: it saw no waiter while this side was
+                // between its check and the store above. Wake it, or both wait.
+                self.shared.condvar.notify_one();
                 drop(self.shared.condvar.wait(guard));
                 self.shared.consumer_waiting.store(false, Ordering::Relaxed);
             }
@@ -141,4 +147,43 @@ pub fn ring_channel<T>(capacity: usize) -> (RingConsumer<T>, RingProducer<T>) {
         },
         RingProducer { prod, shared },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// With room for one item, each side sleeps all the time. So a wakeup that
+    /// is lost between a check and a wait shows as a hang.
+    #[test]
+    fn a_ring_that_is_always_full_or_empty_does_not_hang() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let (mut cons, mut prod) = ring_channel::<u32>(1);
+                std::thread::spawn(move || (0..500_000).all(|n| prod.push(n)));
+                for n in 0..500_000 {
+                    assert_eq!(cons.pop(), Some(n));
+                }
+                assert_eq!(cons.pop(), None);
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(120))
+                .expect("both sides wait");
+        }
+    }
+
+    #[test]
+    fn a_push_into_a_full_ring_ends_when_the_consumer_is_dropped() {
+        let (cons, mut prod) = ring_channel::<u32>(1);
+        assert!(prod.push(1));
+        let push = std::thread::spawn(move || prod.push(2));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(cons);
+        assert!(!push.join().unwrap());
+    }
 }
