@@ -213,24 +213,39 @@ pub struct HashIndex<'a> {
 }
 
 /// EMPTY = 0: kernel-zeroed mmap pages are born initialized, no memset needed.
-/// Valid entries always have lower 32 bits >= 1 (we store offset+1).
+/// Valid entries always have lower 32 bits >= 1 (we store the block number+1).
 const EMPTY: u64 = 0;
 
 /// 8 entries per bucket = 8 × 8 bytes = 64 bytes = 1 cache line.
 /// A single DRAM fetch loads the entire bucket's probe sequence.
 const BUCKET_SIZE: usize = 8;
 
-/// Pack a u32 offset and the upper 32 bits of the hash into a single u64.
-/// Stores offset+1 so that EMPTY (0) is unambiguous.
-#[inline(always)]
-fn pack_entry(offset: u32, hash: u64) -> u64 {
-    (hash & 0xFFFF_FFFF_0000_0000) | (offset as u64 + 1)
+/// The most blocks one table can hold, because an entry has 32 bits for the
+/// block number. With 32-byte blocks that is a text of 128 GiB.
+const MAX_BLOCKS: usize = u32::MAX as usize;
+
+/// How many blocks of a `text_len`-byte text the index holds. Blocks after
+/// [`MAX_BLOCKS`] are left out: a match that starts there is not found, and its
+/// bytes go into the patch as literals. The patch stays correct.
+fn indexed_blocks(text_len: usize, block_size: usize) -> usize {
+    (text_len / block_size).min(MAX_BLOCKS)
 }
 
-/// Extract the u32 offset from a packed entry.
+/// Pack a block number (below [`MAX_BLOCKS`]) and the upper 32 bits of the hash
+/// into a single u64. Stores number+1 so that EMPTY (0) is unambiguous.
+///
+/// The number and not the byte offset: a 32-bit byte offset lost every match
+/// above 4 GiB.
 #[inline(always)]
-fn entry_offset(entry: u64) -> u32 {
-    (entry as u32) - 1
+fn pack_entry(number: usize, hash: u64) -> u64 {
+    debug_assert!(number < MAX_BLOCKS);
+    (hash & 0xFFFF_FFFF_0000_0000) | (number as u64 + 1)
+}
+
+/// Extract the block number from a packed entry.
+#[inline(always)]
+fn entry_number(entry: u64) -> usize {
+    (entry as u32) as usize - 1
 }
 
 /// Extract the 32-bit tag from a packed entry.
@@ -313,7 +328,7 @@ impl<'a> HashIndex<'a> {
             });
         }
 
-        let num_entries = text.len() / block_size;
+        let num_entries = indexed_blocks(text.len(), block_size);
         if num_entries == 0 {
             return Ok(Self {
                 text,
@@ -347,7 +362,7 @@ impl<'a> HashIndex<'a> {
     /// consistent slot states. Lookups during population may miss entries not yet
     /// inserted (resulting in missed matches, not wrong matches).
     pub fn populate(&self) {
-        let num_entries = self.text.len() / self.block_size;
+        let num_entries = indexed_blocks(self.text.len(), self.block_size);
         if num_entries == 0 {
             return;
         }
@@ -357,7 +372,7 @@ impl<'a> HashIndex<'a> {
             (0..num_entries).into_par_iter().for_each(|i| {
                 let offset = i * self.block_size;
                 let h = hash_block(&self.text[offset..offset + self.block_size]);
-                let packed = pack_entry(offset as u32, h);
+                let packed = pack_entry(i, h);
                 let needle_tag = (h >> 32) as u32;
                 let block = &self.text[offset..offset + self.block_size];
 
@@ -372,7 +387,7 @@ impl<'a> HashIndex<'a> {
                                 Err(existing) => {
                                     // Slot claimed by another thread — check duplicate
                                     if entry_tag(existing) == needle_tag {
-                                        let existing_off = entry_offset(existing) as usize;
+                                        let existing_off = entry_number(existing) * self.block_size;
                                         if &self.text[existing_off..existing_off + self.block_size]
                                             == block
                                         {
@@ -386,7 +401,7 @@ impl<'a> HashIndex<'a> {
                                 }
                             }
                         } else if entry_tag(entry) == needle_tag {
-                            let existing_off = entry_offset(entry) as usize;
+                            let existing_off = entry_number(entry) * self.block_size;
                             if &self.text[existing_off..existing_off + self.block_size] == block {
                                 if offset < existing_off {
                                     let _ = self.table.cas(slot, entry, packed);
@@ -430,7 +445,7 @@ impl<'a> HashIndex<'a> {
                     return None;
                 }
                 if entry_tag(entry) == needle_tag {
-                    let o = entry_offset(entry) as usize;
+                    let o = entry_number(entry) * self.block_size;
                     if &self.text[o..o + self.block_size] == block {
                         return Some(o);
                     }
@@ -569,6 +584,16 @@ mod tests {
         let result = idx.longest_substring_match(b"the lazy dog!");
         // "the " at offset 32 is block-aligned (32/4=8), should match
         assert!(result.len >= 4, "expected match >= 4, got {}", result.len);
+    }
+
+    #[test]
+    fn a_text_past_the_block_limit_is_indexed_up_to_it() {
+        assert_eq!(indexed_blocks(100, 32), 3);
+        assert_eq!(indexed_blocks(MAX_BLOCKS * 32, 32), MAX_BLOCKS);
+        assert_eq!(indexed_blocks((MAX_BLOCKS + 5) * 32, 32), MAX_BLOCKS);
+        let last = pack_entry(MAX_BLOCKS - 1, u64::MAX);
+        assert_eq!(entry_number(last), MAX_BLOCKS - 1);
+        assert_eq!(entry_tag(last), u32::MAX);
     }
 
     /// `reserve` gives the file real blocks, not a hole. A sparse file is

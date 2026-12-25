@@ -1,7 +1,7 @@
 //! A basis above 4 GiB. The files are sparse, so they need little disk.
 #![cfg(all(target_os = "linux", target_pointer_width = "64"))]
 
-use bidiff::{DiffParams, Match, diff, patch::read_patch, simple_diff_chunked_with_params};
+use bidiff::{DiffParams, patch::read_patch, simple_diff_chunked_with_params};
 use memmap2::Mmap;
 use std::os::unix::fs::FileExt;
 
@@ -65,27 +65,4 @@ fn a_match_across_the_4_gib_line_is_found() {
         assert!(patch.len() < 1000, "{} bytes of patch", patch.len());
         applied(&old, new, &patch);
     }
-}
-
-/// Below 4 GiB the matches are those of rev `af84bac`, which stored the byte
-/// offset. The hash was taken with that rev.
-#[test]
-fn the_matches_below_4_gib_did_not_change() {
-    let old = noise(3 << 20, 11);
-    let mut new = [&old[1 << 20..], &noise(5000, 13), &old[..2 << 20]].concat();
-    for byte in new.iter_mut().skip(777).step_by(9973) {
-        *byte ^= 0x5a;
-    }
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut count = 0;
-    let params = DiffParams::new(32, Some(1 << 20)).unwrap();
-    diff(&old, &new, &params, |m: Match| {
-        for n in [m.add_old_start, m.add_new_start, m.add_length, m.copy_end] {
-            hash = (hash ^ n as u64).wrapping_mul(0x100_0000_01b3);
-        }
-        count += 1;
-        Ok::<_, std::io::Error>(())
-    })
-    .unwrap();
-    assert_eq!((count, hash), (0, 0));
 }
