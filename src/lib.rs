@@ -455,6 +455,20 @@ impl Default for DiffParams {
     }
 }
 
+/// Send the matches of one chunk, until the end or until the consumer is
+/// dropped because the caller returned an error.
+#[cfg(feature = "diff")]
+fn scan_chunk(obuf: &[u8], nbuf: &[u8], index: &HashIndex, mut prod: RingProducer<Match>) {
+    if prod.is_closed() {
+        return;
+    }
+    for m in BsdiffIterator::new(obuf, nbuf, index) {
+        if !prod.push(m) {
+            return;
+        }
+    }
+}
+
 /// Diff two files
 ///
 /// An error to make the hash table is returned as `E::from(io::Error)`.
@@ -502,11 +516,7 @@ where
         let do_scan = |producers: Vec<RingProducer<Match>>| {
             nbuf.par_chunks(chunk_size)
                 .zip(producers)
-                .for_each(|(nbuf, mut prod)| {
-                    for m in BsdiffIterator::new(obuf, nbuf, &index) {
-                        prod.push(m);
-                    }
-                });
+                .for_each(|(nbuf, prod)| scan_chunk(obuf, nbuf, &index, prod));
         };
 
         let num_threads = params.num_threads;
@@ -643,11 +653,7 @@ where
         let do_scan = |producers: Vec<RingProducer<Match>>| {
             nbuf.par_chunks(chunk_size)
                 .zip(producers)
-                .for_each(|(nbuf, mut prod)| {
-                    for m in BsdiffIterator::new(obuf, nbuf, &index) {
-                        prod.push(m);
-                    }
-                });
+                .for_each(|(nbuf, prod)| scan_chunk(obuf, nbuf, &index, prod));
         };
 
         let num_threads = params.num_threads;

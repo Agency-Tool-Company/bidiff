@@ -9,6 +9,8 @@ use std::sync::{
 
 struct Shared {
     done: AtomicBool,
+    /// The consumer is dropped: nothing takes an item any more.
+    closed: AtomicBool,
     consumer_waiting: AtomicBool,
     producer_waiting: AtomicBool,
     condvar: Condvar,
@@ -26,17 +28,27 @@ pub struct RingConsumer<T> {
 }
 
 impl<T> RingProducer<T> {
-    /// Blocking push. Blocks until space is available.
-    pub fn push(&mut self, item: T) {
+    /// The consumer is dropped, so more work for it has no use.
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// Blocking push. Blocks until space is available. Returns `false`, and
+    /// drops the item, when the consumer is dropped.
+    #[must_use]
+    pub fn push(&mut self, item: T) -> bool {
         let mut item = item;
         loop {
+            if self.is_closed() {
+                return false;
+            }
             match self.prod.try_push(item) {
                 Ok(()) => {
                     if self.shared.consumer_waiting.load(Ordering::Acquire) {
                         let _guard = self.shared.mu.lock().unwrap();
                         self.shared.condvar.notify_one();
                     }
-                    return;
+                    return true;
                 }
                 Err(rejected) => {
                     item = rejected;
@@ -50,7 +62,7 @@ impl<T> RingProducer<T> {
                         continue;
                     }
                     let guard = self.shared.mu.lock().unwrap();
-                    if self.prod.is_full() {
+                    if self.prod.is_full() && !self.is_closed() {
                         self.shared.producer_waiting.store(true, Ordering::Release);
                         drop(self.shared.condvar.wait(guard));
                         self.shared.producer_waiting.store(false, Ordering::Relaxed);
@@ -64,6 +76,15 @@ impl<T> RingProducer<T> {
 impl<T> Drop for RingProducer<T> {
     fn drop(&mut self) {
         self.shared.done.store(true, Ordering::Release);
+        let _guard = self.shared.mu.lock().unwrap();
+        self.shared.condvar.notify_one();
+    }
+}
+
+/// Without this, a producer that waits for space in a full ring waits forever.
+impl<T> Drop for RingConsumer<T> {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
         let _guard = self.shared.mu.lock().unwrap();
         self.shared.condvar.notify_one();
     }
@@ -107,6 +128,7 @@ pub fn ring_channel<T>(capacity: usize) -> (RingConsumer<T>, RingProducer<T>) {
     let (prod, cons) = rb.split();
     let shared = Arc::new(Shared {
         done: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
         consumer_waiting: AtomicBool::new(false),
         producer_waiting: AtomicBool::new(false),
         condvar: Condvar::new(),
